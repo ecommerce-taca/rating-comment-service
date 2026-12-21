@@ -4,12 +4,65 @@ import { CreateReviewDto } from './dto/create-review.dto';
 import { UpdateReviewDto } from './dto/update-review.dto';
 import { ListReviewsQueryDto, DeleteReviewDto } from './dto/list-reviews-query.dto';
 import { ReviewService } from './review.service';
+import { ReviewException } from '../common/filters/http-exception.filter';
 import { Actor, OptionalActor } from '../security/context/actor-context.decorator';
 import { ActorContext } from '../security/context/actor-context.interface';
+
+const ADMIN_REVIEW_READ_ROLES = new Set([
+  'SUPER_ADMIN',
+  'RISK_MANAGER',
+  'CATALOG_ADMIN',
+  'SUPPORT_VIEWER',
+]);
 
 @Controller()
 export class ReviewController {
   constructor(private readonly reviews: ReviewService) {}
+
+  private assertAdminRead(actor: ActorContext): void {
+    if (!actor || !actor.userId) {
+      throw new ReviewException('REVIEW_UNAUTHENTICATED', 'Authentication required.');
+    }
+    const allowed = Array.isArray(actor.roles) && actor.roles.some((r) => ADMIN_REVIEW_READ_ROLES.has(r));
+    if (!allowed) {
+      throw new ReviewException('REVIEW_FORBIDDEN', 'Actor does not have permission to read admin reviews.');
+    }
+  }
+
+  /** Admin read-only — lists all reviews across the platform. */
+  @Get('admin/reviews')
+  adminList(
+    @Query('page') page: string | undefined,
+    @Query('size') size: string | undefined,
+    @Query('status') status: string | undefined,
+    @Query('rating') rating: string | undefined,
+    @Query('q') q: string | undefined,
+    @Actor() actor: ActorContext,
+    @Req() req: Request & { requestId?: string },
+  ) {
+    this.assertAdminRead(actor);
+    return this.reviews.adminList(
+      {
+        page: page ? Number(page) : 1,
+        size: size ? Number(size) : 20,
+        status,
+        rating: rating ? Number(rating) : undefined,
+        q,
+      },
+      req.requestId ?? 'unknown',
+    );
+  }
+
+  /** Admin read-only — gets review detail by id. */
+  @Get('admin/reviews/:reviewId')
+  adminDetail(
+    @Param('reviewId') reviewId: string,
+    @Actor() actor: ActorContext,
+    @Req() req: Request & { requestId?: string },
+  ) {
+    this.assertAdminRead(actor);
+    return this.reviews.adminDetail(reviewId, req.requestId ?? 'unknown');
+  }
 
   /** Public — no authentication required. Returns published reviews + aggregate. */
   @Get('products/:productId/reviews')

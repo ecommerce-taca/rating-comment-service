@@ -35,6 +35,122 @@ export class ReviewService {
   ) {}
 
   // ---------------------------------------------------------------------------
+  // Admin listing & detail — read-only (moderation requires approved policy)
+  // ---------------------------------------------------------------------------
+
+  async adminList(
+    query: { page?: number; size?: number; status?: string; rating?: number; q?: string },
+    requestId: string,
+  ): Promise<object> {
+    const page = Math.max(1, Number(query.page) || 1);
+    const size = Math.min(100, Math.max(1, Number(query.size) || 20));
+    const filter: Record<string, unknown> = {};
+
+    if (query.status && query.status !== 'ALL') {
+      const normalized = String(query.status).trim().toUpperCase();
+      if (!Object.values(ReviewStatus).includes(normalized as ReviewStatus)) {
+        throw new ReviewException('REVIEW_INVALID_INPUT', 'Trạng thái đánh giá không hợp lệ.');
+      }
+      filter['status'] = normalized;
+    }
+
+    if (query.rating !== undefined && query.rating !== null && String(query.rating).trim() !== '') {
+      const parsedRating = Number(query.rating);
+      if (!Number.isInteger(parsedRating) || parsedRating < 1 || parsedRating > 5) {
+        throw new ReviewException('REVIEW_INVALID_INPUT', 'Số sao lọc không hợp lệ (1-5).');
+      }
+      filter['rating'] = parsedRating;
+    }
+
+    if (query.q && query.q.trim()) {
+      const escaped = query.q.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const regex = new RegExp(escaped, 'i');
+      filter['$or'] = [
+        { comment: regex },
+        { product_id: regex },
+        { shop_id: regex },
+        { order_id: regex },
+        { buyer_display_name: regex },
+      ];
+    }
+
+    const skip = (page - 1) * size;
+    const [reviews, total] = await Promise.all([
+      this.reviewModel.find(filter).sort({ created_at: -1 }).skip(skip).limit(size).lean(),
+      this.reviewModel.countDocuments(filter),
+    ]);
+
+    return {
+      data: reviews.map((review) => ({
+        review_id: review._id,
+        product_id: review.product_id,
+        shop_id: review.shop_id,
+        order_id: review.order_id,
+        sku_id: review.sku_id,
+        variant_label: review.variant_label || null,
+        rating: review.rating,
+        comment: review.comment || '',
+        status: review.status,
+        is_verified_purchase: review.is_verified_purchase,
+        buyer_display_name: review.buyer_display_name || this.maskDisplayName(review.buyer_user_id),
+        media_count: Array.isArray(review.media_ids) ? review.media_ids.length : 0,
+        created_at: review.created_at,
+        edited_at: review.edited_at,
+        deleted_at: review.deleted_at,
+      })),
+      meta: {
+        request_id: requestId,
+        page,
+        size,
+        total,
+        total_pages: total === 0 ? 1 : Math.ceil(total / size),
+      },
+    };
+  }
+
+  async adminDetail(reviewId: string, requestId: string): Promise<object> {
+    const review = await this.reviewModel.findById(reviewId).lean();
+    if (!review) {
+      throw new ReviewException('REVIEW_NOT_FOUND', 'Không tìm thấy đánh giá.');
+    }
+
+    const media = await this.mediaModel
+      .find({ review_id: review._id })
+      .sort({ sort_order: 1 })
+      .lean();
+
+    return {
+      data: {
+        review_id: review._id,
+        product_id: review.product_id,
+        shop_id: review.shop_id,
+        order_id: review.order_id,
+        sku_id: review.sku_id,
+        variant_label: review.variant_label || null,
+        rating: review.rating,
+        comment: review.comment || '',
+        status: review.status,
+        version: review.version,
+        is_verified_purchase: review.is_verified_purchase,
+        buyer_user_id: review.buyer_user_id,
+        buyer_display_name: review.buyer_display_name || this.maskDisplayName(review.buyer_user_id),
+        media: media.map((m) => ({
+          media_id: m._id,
+          url: m.status === MediaStatus.READY ? this.buildPublicMediaUrl(m.object_key) : null,
+          status: m.status,
+        })),
+        created_at: review.created_at,
+        updated_at: review.updated_at,
+        edited_at: review.edited_at,
+        deleted_at: review.deleted_at,
+      },
+      meta: {
+        request_id: requestId,
+      },
+    };
+  }
+
+  // ---------------------------------------------------------------------------
   // Public listing — no authentication required
   // ---------------------------------------------------------------------------
 

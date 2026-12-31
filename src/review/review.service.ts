@@ -3,14 +3,14 @@ import { InjectModel, InjectConnection } from '@nestjs/mongoose';
 import { Model, Connection, ClientSession } from 'mongoose';
 import { Review, ReviewDocument } from './schemas/review.schema';
 import { ReviewMedia, ReviewMediaDocument } from './schemas/review-media.schema';
-import { SellerReply } from './schemas/seller-reply.schema';
+import { SellerReply, SellerReplyDocument } from './schemas/seller-reply.schema';
 import { RatingAggregate, RatingAggregateDocument } from './schemas/rating-aggregate.schema';
 import { ReviewAudit } from './schemas/review-audit.schema';
 import { OutboxEvent } from '../outbox/schemas/outbox-event.schema';
 import { CreateReviewDto } from './dto/create-review.dto';
 import { UpdateReviewDto } from './dto/update-review.dto';
 import { ListReviewsQueryDto, DeleteReviewDto } from './dto/list-reviews-query.dto';
-import { ReviewStatus, MediaStatus } from '../common/enums/review-status.enum';
+import { ReviewStatus, MediaStatus, ReplyStatus } from '../common/enums/review-status.enum';
 import { ActorContext } from '../security/context/actor-context.interface';
 import { ReviewException } from '../common/filters/http-exception.filter';
 import { EligibilityService } from '../eligibility/eligibility.service';
@@ -32,6 +32,7 @@ export class ReviewService {
     @InjectConnection() private readonly connection: Connection,
     private readonly eligibilityService: EligibilityService,
     private readonly aggregateService: AggregateService,
+    @InjectModel(SellerReply.name) private readonly replyModel: Model<SellerReplyDocument>,
   ) {}
 
   // ---------------------------------------------------------------------------
@@ -159,7 +160,10 @@ export class ReviewService {
     query: ListReviewsQueryDto,
     requestId: string,
   ): Promise<object> {
-    const { page, size, sort, rating, with_media: withMedia } = query;
+    const page = query.page ?? 1;
+    const size = query.size ?? REVIEW_LIMITS.defaultPageSize;
+    const sort = query.sort ?? 'newest';
+    const { rating, with_media: withMedia } = query;
 
     // Build filter — only PUBLISHED reviews are public
     const filter: Record<string, unknown> = {
@@ -168,43 +172,27 @@ export class ReviewService {
     };
     if (rating) filter['rating'] = rating;
 
-    // Sort
-    const sortOptions: Record<string, SortOrder> = rating
-      ? { rating: -1, created_at: -1 }
-      : { created_at: -1 };
+    // Sort by explicit sort query param (default: newest)
+    const sortOptions: Record<string, 1 | -1> =
+      sort === 'rating_desc'
+        ? { rating: -1, created_at: -1 }
+        : { created_at: -1 };
 
     const skip = (page - 1) * size;
-    const [reviews, total, aggregate] = await Promise.all([
-      this.reviewModel.find(filter).sort(sortOptions).skip(skip).limit(size).lean(),
-      this.reviewModel.countDocuments(filter),
+    const [{ reviews, total }, aggregate] = await Promise.all([
+      withMedia === true
+        ? this.queryReviewsWithReadyMedia(filter, sortOptions, skip, size)
+        : this.queryReviewsStandard(filter, sortOptions, skip, size),
       this.aggregateModel.findById(productId).lean(),
     ]);
 
-    // Fetch media for READY status
-    const mediaByReview: Record<string, ReviewMedia[]> = {};
-    if (reviews.length > 0) {
-      const reviewIds = reviews.map((r) => r._id);
-      const allMedia = await this.mediaModel
-        .find({ review_id: { $in: reviewIds }, status: MediaStatus.READY })
-        .sort({ sort_order: 1 })
-        .lean();
-
-      for (const m of allMedia) {
-        if (!mediaByReview[m.review_id]) mediaByReview[m.review_id] = [];
-        mediaByReview[m.review_id]!.push(m);
-      }
-    }
+    const { mediaByReview, replyByReview } = await this.loadMediaAndReplies(
+      reviews.map((r) => r._id),
+    );
 
     const reviewsWithDetails = reviews.map((review) => {
       const reviewMedia = mediaByReview[review._id] ?? [];
-      const mediaItems = withMedia
-        ? reviewMedia.map((m) => ({
-            media_id: m._id,
-            url: this.buildPublicMediaUrl(m.object_key),
-            type: 'IMAGE',
-            status: m.status,
-          }))
-        : [];
+      const reply = replyByReview[review._id];
 
       return {
         review_id: review._id,
@@ -213,13 +201,24 @@ export class ReviewService {
         variant_label: review.variant_label || undefined,
         rating: review.rating,
         comment: review.comment || undefined,
-        media: mediaItems,
+        media: reviewMedia.map((m) => ({
+          media_id: m._id,
+          url: this.buildPublicMediaUrl(m.object_key),
+          type: 'IMAGE',
+          status: m.status,
+        })),
         author: {
           display_name: review.buyer_display_name || this.maskDisplayName(review.buyer_user_id),
           avatar_url: null,
         },
         is_verified_purchase: review.is_verified_purchase,
-        // seller_reply is loaded separately for efficiency — omitted in list for now
+        seller_reply: reply
+          ? {
+              content: reply.content,
+              version: reply.version,
+              replied_at: reply.updated_at ?? reply.created_at,
+            }
+          : null,
         created_at: review.created_at,
         edited_at: review.edited_at,
       };
@@ -230,6 +229,93 @@ export class ReviewService {
         aggregate: aggregate
           ? { avg: aggregate.avg, count: aggregate.count, distribution: aggregate.distribution }
           : { avg: 0, count: 0, distribution: { '1': 0, '2': 0, '3': 0, '4': 0, '5': 0 } },
+        reviews: reviewsWithDetails,
+      },
+      meta: {
+        request_id: requestId,
+        page,
+        size,
+        total,
+        total_pages: Math.ceil(total / size),
+      },
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Buyer's own reviews — strictly scoped to authenticated actor.userId
+  // ---------------------------------------------------------------------------
+
+  async listMyReviews(
+    actor: ActorContext,
+    query: ListReviewsQueryDto,
+    requestId: string,
+  ): Promise<object> {
+    if (!actor || !actor.userId) {
+      throw new ReviewException('REVIEW_UNAUTHENTICATED', 'Authentication required.');
+    }
+
+    const page = query.page ?? 1;
+    const size = query.size ?? REVIEW_LIMITS.defaultPageSize;
+    const sort = query.sort ?? 'newest';
+    const { rating, with_media: withMedia } = query;
+
+    // Never trust user_id from query/body — always scope strictly to actor.userId
+    const filter: Record<string, unknown> = {
+      buyer_user_id: actor.userId,
+      status: { $ne: ReviewStatus.DELETED },
+    };
+    if (rating) filter['rating'] = rating;
+
+    const sortOptions: Record<string, 1 | -1> =
+      sort === 'rating_desc'
+        ? { rating: -1, created_at: -1 }
+        : { created_at: -1 };
+
+    const skip = (page - 1) * size;
+    const { reviews, total } =
+      withMedia === true
+        ? await this.queryReviewsWithReadyMedia(filter, sortOptions, skip, size)
+        : await this.queryReviewsStandard(filter, sortOptions, skip, size);
+
+    const { mediaByReview, replyByReview } = await this.loadMediaAndReplies(
+      reviews.map((r) => r._id),
+    );
+
+    const reviewsWithDetails = reviews.map((review) => {
+      const reviewMedia = mediaByReview[review._id] ?? [];
+      const reply = replyByReview[review._id];
+
+      return {
+        review_id: review._id,
+        order_id: review.order_id,
+        product_id: review.product_id,
+        sku_id: review.sku_id,
+        variant_label: review.variant_label || undefined,
+        rating: review.rating,
+        comment: review.comment || undefined,
+        media: reviewMedia.map((m) => ({
+          media_id: m._id,
+          url: this.buildPublicMediaUrl(m.object_key),
+          type: 'IMAGE',
+          status: m.status,
+        })),
+        status: review.status,
+        version: review.version,
+        is_verified_purchase: review.is_verified_purchase,
+        seller_reply: reply
+          ? {
+              content: reply.content,
+              version: reply.version,
+              replied_at: reply.updated_at ?? reply.created_at,
+            }
+          : null,
+        created_at: review.created_at,
+        edited_at: review.edited_at,
+      };
+    });
+
+    return {
+      data: {
         reviews: reviewsWithDetails,
       },
       meta: {
@@ -688,20 +774,117 @@ export class ReviewService {
       );
     }
 
-    // For new reviews, validate there's no cross-review media reuse
-    if (reviewId === null) {
-      for (const m of foundMedia) {
-        if (m.review_id && m.review_id !== reviewId) {
-          throw new ReviewException('REVIEW_MEDIA_INVALID', 'Media belongs to another review.');
-        }
+    // Validate no cross-review media reuse
+    for (const m of foundMedia) {
+      if (reviewId === null && m.review_id) {
+        throw new ReviewException('REVIEW_MEDIA_INVALID', 'Media belongs to another review.');
+      }
+      if (reviewId !== null && m.review_id !== reviewId) {
+        throw new ReviewException('REVIEW_MEDIA_INVALID', 'Media belongs to another review.');
       }
     }
   }
 
+  private async queryReviewsStandard(
+    filter: Record<string, unknown>,
+    sortOptions: Record<string, SortOrder>,
+    skip: number,
+    size: number,
+  ): Promise<{ reviews: Review[]; total: number }> {
+    const [reviews, total] = await Promise.all([
+      this.reviewModel.find(filter).sort(sortOptions).skip(skip).limit(size).lean(),
+      this.reviewModel.countDocuments(filter),
+    ]);
+    return { reviews: reviews as Review[], total };
+  }
+
+  private async queryReviewsWithReadyMedia(
+    filter: Record<string, unknown>,
+    sortOptions: Record<string, 1 | -1>,
+    skip: number,
+    size: number,
+  ): Promise<{ reviews: Review[]; total: number }> {
+    const [result] = await this.reviewModel.aggregate<{
+      items: Review[];
+      total: Array<{ count: number }>;
+    }>([
+      { $match: filter },
+      {
+        $lookup: {
+          from: this.mediaModel.collection.name,
+          let: { reviewId: '$_id' },
+          pipeline: [
+            {
+              $match: {
+                $expr: { $eq: ['$review_id', '$$reviewId'] },
+                status: MediaStatus.READY,
+                deleted_at: null,
+              },
+            },
+            { $limit: 1 },
+            { $project: { _id: 1 } },
+          ],
+          as: '_ready_media',
+        },
+      },
+      { $match: { _ready_media: { $ne: [] } } },
+      {
+        $facet: {
+          items: [
+            { $sort: sortOptions },
+            { $skip: skip },
+            { $limit: size },
+            { $project: { _ready_media: 0 } },
+          ],
+          total: [{ $count: 'count' }],
+        },
+      },
+    ]);
+
+    return {
+      reviews: result?.items ?? [],
+      total: result?.total?.[0]?.count ?? 0,
+    };
+  }
+
+  private async loadMediaAndReplies(reviewIds: string[]): Promise<{
+    mediaByReview: Record<string, ReviewMedia[]>;
+    replyByReview: Record<string, SellerReply>;
+  }> {
+    const mediaByReview: Record<string, ReviewMedia[]> = {};
+    const replyByReview: Record<string, SellerReply> = {};
+
+    if (reviewIds.length === 0) {
+      return { mediaByReview, replyByReview };
+    }
+
+    const [allMedia, allReplies] = await Promise.all([
+      this.mediaModel
+        .find({ review_id: { $in: reviewIds }, status: MediaStatus.READY, deleted_at: null })
+        .sort({ sort_order: 1 })
+        .lean(),
+      this.replyModel
+        .find({ review_id: { $in: reviewIds }, status: ReplyStatus.PUBLISHED, deleted_at: null })
+        .lean(),
+    ]);
+
+    for (const m of allMedia) {
+      if (!mediaByReview[m.review_id]) mediaByReview[m.review_id] = [];
+      mediaByReview[m.review_id]!.push(m as ReviewMedia);
+    }
+
+    for (const reply of allReplies) {
+      replyByReview[reply.review_id] = reply as SellerReply;
+    }
+
+    return { mediaByReview, replyByReview };
+  }
+
   private buildPublicMediaUrl(objectKey: string): string {
     // CDN URL — in local dev, this would be the MinIO endpoint
-    const cdnBase = process.env['CDN_BASE_URL'] ?? 'https://cdn.taca.vn/r';
-    return `${cdnBase}/${objectKey}`;
+    const cdnBase = (process.env['CDN_BASE_URL'] ?? 'https://cdn.taca.vn/r').replace(/\/+$/, '');
+    const normalizedKey = objectKey.replace(/^\/+/, '');
+    return `${cdnBase}/${normalizedKey}`;
   }
 
   private maskDisplayName(userId: string): string {

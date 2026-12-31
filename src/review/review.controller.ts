@@ -1,4 +1,4 @@
-import { Body, Controller, Delete, Get, Param, Patch, Post, Query, Req } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Param, Patch, Post, Query, Req, UseGuards } from '@nestjs/common';
 import { Request } from 'express';
 import { CreateReviewDto } from './dto/create-review.dto';
 import { UpdateReviewDto } from './dto/update-review.dto';
@@ -7,6 +7,8 @@ import { ReviewService } from './review.service';
 import { ReviewException } from '../common/filters/http-exception.filter';
 import { Actor, OptionalActor } from '../security/context/actor-context.decorator';
 import { ActorContext } from '../security/context/actor-context.interface';
+import { ActorContextGuard } from '../security/guards/actor-context.guard';
+import { AuthenticatedGuard } from '../security/guards/authenticated.guard';
 
 const ADMIN_REVIEW_READ_ROLES = new Set([
   'SUPER_ADMIN',
@@ -62,6 +64,17 @@ export class ReviewController {
   ) {
     this.assertAdminRead(actor);
     return this.reviews.adminDetail(reviewId, req.requestId ?? 'unknown');
+  }
+
+  /** Authenticated buyer — lists reviews belonging to the current actor only. */
+  @Get('users/me/reviews')
+  @UseGuards(ActorContextGuard, AuthenticatedGuard)
+  listMine(
+    @Query() query: ListReviewsQueryDto,
+    @Actor() actor: ActorContext,
+    @Req() req: Request & { requestId?: string },
+  ) {
+    return this.reviews.listMyReviews(actor, query, req.requestId ?? 'unknown');
   }
 
   /** Public — no authentication required. Returns published reviews + aggregate. */
